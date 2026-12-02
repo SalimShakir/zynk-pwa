@@ -487,7 +487,7 @@ body.kb-open #scrim{display:none}
         <div class="pin-box">0</div><div class="pin-box">0</div><div class="pin-box">0</div>
         <input id="pairPin" type="tel" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" aria-label="6-digit pairing PIN">
       </div>
-      <div id="pairErr">Invalid PIN</div>
+      <div id="pairErr" role="alert">Could not connect to the PC. Your PIN has not been verified yet.</div>
       <div class="pair-mode">
         <button id="pairModeLocal" class="mode-btn active">Local Wi-Fi</button>
         <button id="pairModeRemote" class="mode-btn">Remote (Tailscale)</button>
@@ -787,7 +787,7 @@ async function setWake() {
 /* ================================================================
    WebSocket
 ================================================================ */
-let ws = null, wsTimer = null, wsRetry = 0, rtt = null, pingTimer = null, wsState = 'off', pairingPin = null, paired = false, pcAspect = 16 / 9;
+let ws = null, wsTimer = null, wsConnectTimer = null, wsRetry = 0, rtt = null, pingTimer = null, wsState = 'off', pairingPin = null, paired = false, pcAspect = 16 / 9;
 let connectionMode = 'local'; // 'local' | 'remote'
 let remoteIp = null;
 function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
@@ -798,8 +798,18 @@ function renderStatus() {
   $('startDot').style.background = wsState === 'live' ? 'var(--accent)' : 'var(--warn)';
   $('startInfo').textContent = wsState === 'live' ? 'Connected to PC' : wsState === 'connecting' ? 'Connecting to PC…' : 'Waiting for PC…';
 }
+function showPairConnectionError(message) {
+  $('pairErr').textContent = message;
+  $('pairErr').style.display = 'block';
+  $('pair').style.display = 'flex';
+  $('start').classList.add('hidden');
+}
+function clearWsConnectTimer() {
+  if (wsConnectTimer) { clearTimeout(wsConnectTimer); wsConnectTimer = null; }
+}
 function connectWS() {
   clearTimeout(wsTimer);
+  clearWsConnectTimer();
   if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
   wsState = 'connecting'; renderStatus();
   let host = remoteIp ? remoteIp + ':8000' : location.host;
@@ -807,9 +817,28 @@ function connectWS() {
   let url = proto + '//' + host + '/ws';
   if (pairingPin) url += '?pin=' + encodeURIComponent(pairingPin);
   let sock;
-  try { sock = new WebSocket(url); } catch (e) { wsState = 'off'; renderStatus(); return; }
+  try { sock = new WebSocket(url); }
+  catch (e) {
+    wsState = 'off'; renderStatus();
+    if (!paired) showPairConnectionError('Could not start the connection. Check the PC address and try again.');
+    return;
+  }
   ws = sock;
-  sock.onopen = () => { wsRetry = 0; paired = true; wsState = 'live'; renderStatus(); startPing(); if (paused) send({ t: 'p', p: true }); };
+  // Browsers intentionally hide WebSocket handshake details (including HTTP 403)
+  // from page JavaScript. Do not label every failure as an invalid PIN.
+  wsConnectTimer = setTimeout(() => {
+    if (ws !== sock || sock.readyState === 1) return;
+    try { sock.close(); } catch (e) {}
+    if (!paired) {
+      ws = null; wsState = 'off'; renderStatus();
+      showPairConnectionError('Connection timed out. Check that the PC is running, both devices are on the same Wi-Fi, and the PC address is correct. The PIN has not been verified.');
+    }
+  }, 10000);
+  sock.onopen = () => {
+    clearWsConnectTimer(); wsRetry = 0; paired = true; wsState = 'live';
+    $('pairErr').style.display = 'none'; renderStatus(); startPing();
+    if (paused) send({ t: 'p', p: true });
+  };
   sock.onmessage = ev => {
     try {
       const m = JSON.parse(ev.data);
@@ -821,8 +850,19 @@ function connectWS() {
       }
     } catch (e) {}
   };
-  sock.onclose = () => { if (ws !== sock) return; stopPing(); wsState = 'off'; rtt = null; renderStatus(); if (!paired) { try { sessionStorage.removeItem('zynkPin'); } catch (e) {} $('pairErr').style.display = 'block'; $('pair').style.display = 'flex'; $('start').classList.add('hidden'); } else { wsRetry++; wsTimer = setTimeout(connectWS, Math.min(3500, 400 * wsRetry)); } };
-  sock.onerror = () => { try { sock.close(); } catch (e) {}; if (!paired) { try { sessionStorage.removeItem('zynkPin'); } catch (e) {} clearTimeout(wsTimer); wsState = 'off'; renderStatus(); ws = null; $('pairErr').style.display = 'block'; $('pair').style.display = 'flex'; $('start').classList.add('hidden'); } };
+  sock.onclose = () => {
+    if (ws !== sock) return;
+    clearWsConnectTimer(); stopPing(); wsState = 'off'; rtt = null; renderStatus();
+    if (!paired) {
+      ws = null;
+      showPairConnectionError('Could not establish a secure connection to the PC. Check its address, Wi-Fi and HTTPS certificate. The PIN has not been verified; this does not necessarily mean it is wrong.');
+    } else { wsRetry++; wsTimer = setTimeout(connectWS, Math.min(3500, 400 * wsRetry)); }
+  };
+  sock.onerror = () => {
+    // onerror contains no useful diagnostic details in browser WebSocket APIs.
+    // Let onclose provide one consistent, non-misleading message.
+    try { sock.close(); } catch (e) {}
+  };
 }
 function startPing() { stopPing(); pingTimer = setInterval(() => send({ t: 'ping', ts: performance.now() }), 1500); send({ t: 'ping', ts: performance.now() }); }
 function stopPing() { clearInterval(pingTimer); }
